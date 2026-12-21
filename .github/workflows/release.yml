@@ -1,0 +1,122 @@
+name: Build and publish release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build (${{ matrix.platform }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            platform: linux-x86_64
+            bundles: deb
+          - runner: windows-latest
+            platform: windows-x86_64
+            bundles: msi,nsis
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install Linux desktop dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential curl file libssl-dev libxdo-dev libwebkit2gtk-4.1-dev librsvg2-dev
+
+      - name: Install frontend dependencies
+        working-directory: frontend
+        run: npm ci
+
+      - name: Build web frontend
+        working-directory: frontend
+        run: npm run build
+
+      - name: Build web server
+        run: cargo build --release --locked --manifest-path backend/Cargo.toml
+
+      - name: Prepare Windows release assets
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $out = Join-Path $env:RUNNER_TEMP "release-assets"
+          $web = Join-Path $env:RUNNER_TEMP "sqlmongo-web"
+          New-Item -ItemType Directory -Force -Path $out, $web | Out-Null
+          Copy-Item "backend/target/release/sqlmongo.exe" $web
+          Copy-Item "README.md", "USER_GUIDE.md", "LICENSE" $web
+          $archive = Join-Path $out "sqlmongo-web-$env:GITHUB_REF_NAME-windows-x86_64.zip"
+          Compress-Archive -Path (Join-Path $web "*") -DestinationPath $archive
+
+      - name: Prepare Linux release assets
+        if: runner.os == 'Linux'
+        run: |
+          out="$RUNNER_TEMP/release-assets"
+          web="$RUNNER_TEMP/sqlmongo-web"
+          mkdir -p "$out" "$web"
+          cp backend/target/release/sqlmongo "$web/"
+          cp README.md USER_GUIDE.md LICENSE "$web/"
+          tar -czf "$out/sqlmongo-web-${GITHUB_REF_NAME}-linux-x86_64.tar.gz" -C "$web" .
+
+      - name: Build Tauri desktop installers
+        working-directory: frontend
+        run: npm run tauri build -- --bundles ${{ matrix.bundles }}
+
+      - name: Collect Windows installers
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $out = Join-Path $env:RUNNER_TEMP "release-assets"
+          Get-ChildItem "frontend/src-tauri/target/release/bundle/msi" -Filter "*.msi" -File | Copy-Item -Destination $out
+          Get-ChildItem "frontend/src-tauri/target/release/bundle/nsis" -Filter "*.exe" -File | Copy-Item -Destination $out
+          if (-not (Get-ChildItem $out -File)) {
+            throw "No release assets were produced."
+          }
+
+      - name: Collect Linux installer
+        if: runner.os == 'Linux'
+        run: cp frontend/src-tauri/target/release/bundle/deb/*.deb "$RUNNER_TEMP/release-assets/"
+
+      - name: Upload release assets
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-assets-${{ matrix.platform }}
+          path: ${{ runner.temp }}/release-assets/*
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download platform assets
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Create release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.ref_name }}
+          name: SQLMongo ${{ github.ref_name }}
+          generate_release_notes: true
+          files: release-assets/*

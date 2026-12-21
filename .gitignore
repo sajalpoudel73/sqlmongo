@@ -1,0 +1,19 @@
+# Rust build output
+/backend/target/
+/frontend/src-tauri/target/
+
+# Generated frontend and embedded web assets
+/frontend/node_modules/
+/frontend/dist/
+/frontend/dist-desktop/
+/backend/static/
+
+# Local configuration and logs
+.env
+.env.local
+.env.*.local
+*.log
+
+# Operating system files
+.DS_Store
+Thumbs.db

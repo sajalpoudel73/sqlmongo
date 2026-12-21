@@ -1,0 +1,66 @@
+<!-- <svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <rect width="1024" height="1024" rx="224" fill="#172554"/>
+  <ellipse cx="512" cy="300" rx="260" ry="104" fill="#38bdf8"/>
+  <path d="M252 300v360c0 58 116 104 260 104s260-46 260-104V300" fill="#0ea5e9"/>
+  <path d="M252 420c0 58 116 104 260 104s260-46 260-104M252 540c0 58 116 104 260 104s260-46 260-104" fill="none" stroke="#172554" stroke-width="32"/>
+  <path d="M434 250h156v64H434zm-20 312h196v72H414z" fill="#f8fafc"/>
+</svg> -->
+
+
+
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+  <defs>
+    <linearGradient id="bg" x2="1" y2="1">
+      <stop stop-color="#061B59"/>
+      <stop offset="1" stop-color="#00091F"/>
+    </linearGradient>
+    <linearGradient id="blue" x2="1" y2="1">
+      <stop stop-color="#26C6FF"/>
+      <stop offset=".55" stop-color="#087BFF"/>
+      <stop offset="1" stop-color="#0034BD"/>
+    </linearGradient>
+    <linearGradient id="green" x2="1" y2="1">
+      <stop stop-color="#55F57B"/>
+      <stop offset=".5" stop-color="#08C968"/>
+      <stop offset="1" stop-color="#00834D"/>
+    </linearGradient>
+    <linearGradient id="arrow">
+      <stop stop-color="#087CFF"/>
+      <stop offset="1" stop-color="#57F36B"/>
+    </linearGradient>
+    <linearGradient id="leaf" x2="1" y2="1">
+      <stop stop-color="#8BFF65"/>
+      <stop offset="1" stop-color="#00C95A"/>
+    </linearGradient>
+    <linearGradient id="badge" x2="1" y2="1">
+      <stop stop-color="#123D83"/>
+      <stop offset="1" stop-color="#001849"/>
+    </linearGradient>
+  </defs>
+
+  <rect width="512" height="512" rx="92" fill="url(#bg)"/>
+
+  <!-- Conversion arrows -->
+  <path d="M177 137 C210 96 287 93 333 137 L322 109 L365 150 L308 160 L321 143 C281 110 220 113 191 145 Z" fill="url(#arrow)"/>
+  <path d="M334 352 C299 397 220 401 177 359 L189 389 L145 345 L203 337 L189 354 C226 389 287 385 316 344 Z" fill="url(#arrow)"/>
+
+  <!-- SQL database -->
+  <path d="M75 192 C75 162 224 162 224 192 L224 319 C224 350 75 350 75 319 Z" fill="url(#blue)"/>
+  <ellipse cx="149.5" cy="192" rx="74.5" ry="27" fill="#25B6FF"/>
+  <path d="M75 244 C75 270 224 270 224 244" fill="none" stroke="#002A82" stroke-width="9"/>
+  <path d="M75 296 C75 322 224 322 224 296" fill="none" stroke="#002A82" stroke-width="9"/>
+
+  <!-- MongoDB database -->
+  <path d="M288 192 C288 162 437 162 437 192 L437 319 C437 350 288 350 288 319 Z" fill="url(#green)"/>
+  <ellipse cx="362.5" cy="192" rx="74.5" ry="27" fill="#4DEB77"/>
+  <path d="M288 244 C288 270 437 270 437 244" fill="none" stroke="#006B42" stroke-width="9"/>
+  <path d="M288 296 C288 322 437 322 437 296" fill="none" stroke="#006B42" stroke-width="9"/>
+
+  <!-- MongoDB leaf -->
+  <path d="M362 227 C332 266 328 290 358 329 C363 336 363 343 363 349 C367 345 368 337 369 329 C398 289 392 261 362 227Z" fill="url(#leaf)"/>
+  <path d="M363 240 L363 343" stroke="#00A74E" stroke-width="3" opacity=".8"/>
+
+  <!-- SQL label -->
+  <rect x="107" y="230" width="160" height="75" rx="22" fill="url(#badge)"/>
+  <text x="187" y="283" text-anchor="middle" font-family="Arial,sans-serif" font-weight="800" font-size="49" fill="#fff">SQL</text>
+</svg>
