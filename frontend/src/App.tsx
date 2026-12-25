@@ -12,6 +12,9 @@ const EXAMPLES = [
   ['Left join + group', 'SELECT u.name, COUNT(o._id) AS orders, SUM(o.total) AS spent\nFROM users u\nLEFT JOIN orders o ON o.user_id = u._id\nGROUP BY u.name\nORDER BY spent DESC'],
   ['3-way join', 'SELECT p.category, COUNT(*) AS lines, SUM(i.qty * i.unit_price) AS revenue\nFROM orders o\nJOIN order_items i ON i.order_id = o._id\nJOIN products p ON p.sku IS NOT NULL AND p._id = i.product_id\nWHERE o.status <> \'cancelled\'\nGROUP BY p.category\nHAVING revenue > 100\nORDER BY revenue DESC'],
   ['Dates', "SELECT YEAR(created_at) AS y, MONTH(created_at) AS m, COUNT(*) AS n\nFROM orders\nWHERE created_at >= '2024-03-01'\nGROUP BY y, m\nORDER BY y, m"],
+  ['Array find', "SELECT name, ARRAY_FIND(companies,'name','Facebook').id AS fb_id\nFROM users"],
+  ['Array any', "SELECT * FROM users\nWHERE ARRAY_ANY(companies, name = 'Facebook' AND id > 10)"],
+  ['Unnest', "SELECT u.name, c.name AS company, c.id\nFROM users u\nCROSS JOIN UNNEST(u.companies) AS c\nWHERE c.name = 'Facebook'"],
 ]
 
 type Hist = { sql: string; at: number; ok: boolean }

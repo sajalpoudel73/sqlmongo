@@ -113,6 +113,8 @@ pub fn shape(plan: &Plan, docs: &[Document], sample: &HashMap<String, Vec<String
             if keys.is_empty() {
                 if let Some(fs) = sample.get(collection) {
                     keys = fs.iter().filter(|f| !f.contains('.')).cloned().collect();
+                } else {
+                    keys = plan.schema.iter().filter(|f| !f.contains('.')).cloned().collect();
                 }
             }
             if let Some(pos) = keys.iter().position(|k| k == "_id") {

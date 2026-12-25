@@ -57,7 +57,9 @@ The `.deb` package is created under `frontend/src-tauri/target/release/bundle/de
 Supported: SELECT [DISTINCT], expressions/functions, JOIN / LEFT JOIN / RIGHT JOIN (first join) / CROSS / comma joins / USING,
 WHERE (=, <>, <, IN, BETWEEN, LIKE, REGEXP, IS NULL, AND/OR/NOT), GROUP BY, HAVING, COUNT/SUM/AVG/MIN/MAX/COUNT(DISTINCT)/GROUP_CONCAT,
 ORDER BY, LIMIT/OFFSET, SHOW TABLES, SHOW DATABASES, DESCRIBE coll, USE db. Read-only.
-Not supported: subqueries, UNION, FULL JOIN, window functions, writes.
+Array support: `ARRAY_FIND(array_field, 'key', value[, 'member'])`, `ARRAY_FILTER(...)`, `ARRAY_ANY(array_field, predicate)`, and `UNNEST(array_field) AS alias` (including `LEFT JOIN UNNEST(...)`).
+Not supported: recursive CTEs, LATERAL subqueries, UNION, FULL JOIN, window functions, writes.
+`IS NULL` treats null, missing fields, and empty arrays (`[]`) as null; `IS NOT NULL` excludes all three.
 Nested fields: `address.city` (or `u.address.city`). Use backticks for odd names. With several tables, qualify columns with an alias.
 On Linux, saved connection credentials use the Secret Service API, so a Secret Service provider (such as GNOME Keyring) must be available in the user's session. Windows uses Windows Credential Manager. The vault is not currently supported on macOS.
 

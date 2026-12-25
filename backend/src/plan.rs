@@ -7,6 +7,7 @@ use bson::{Bson, Document};
 use sqlparser::ast::{
     BinaryOperator as BinOp, Distinct, Expr, GroupByExpr, Ident, JoinConstraint, JoinOperator,
     LimitClause, ObjectName, ObjectNamePart, OrderByKind, Query, Select, SelectItem,
+    FunctionArg, FunctionArgExpr,
     SelectItemQualifiedWildcardKind, SetExpr, Statement, TableFactor, Value as SqlValue,
 };
 use sqlparser::dialect::MySqlDialect;
@@ -25,6 +26,7 @@ pub struct Plan {
     pub collection: String,
     pub pipeline: Vec<Document>,
     pub columns: Vec<OutCol>,
+    pub schema: HashSet<String>,
     /// For aggregate-only queries (no GROUP BY): SQL returns one row even for empty input.
     /// Run this on any non-empty collection to get that row.
     pub empty_row_pipeline: Option<Vec<Document>>,
@@ -45,7 +47,14 @@ struct FromItem {
     kind: JoinKind,
     on: Option<Expr>,
     using: Vec<String>,
+    unnest: Option<Expr>,
+    derived_query: Option<Box<Query>>,
+    derived_pipeline: Vec<Document>,
+    schema: HashSet<String>,
+    column_aliases: Vec<String>,
 }
+
+type CteMap = HashMap<String, (Box<Query>, Vec<String>)>;
 
 enum Sel {
     Expr(Expr, Option<String>),
@@ -55,7 +64,8 @@ enum Sel {
 // ---------------------------------------------------------------------------
 
 pub fn parse_select(sql: &str) -> Result<Query> {
-    let stmts = Parser::parse_sql(&MySqlDialect {}, sql)
+    let rewritten = rewrite_unnest(sql);
+    let stmts = Parser::parse_sql(&MySqlDialect {}, &rewritten)
         .map_err(|e| anyhow!("{}", e.to_string().trim_start_matches("sql parser error: ")))?;
     if stmts.len() != 1 {
         bail!("Please run one statement at a time");
@@ -71,9 +81,6 @@ pub fn parse_select(sql: &str) -> Result<Query> {
 }
 
 fn select_of(q: &Query) -> Result<&Select> {
-    if q.with.is_some() {
-        bail!("WITH (CTEs) are not supported");
-    }
     match q.body.as_ref() {
         SetExpr::Select(s) => Ok(s.as_ref()),
         SetExpr::SetOperation { .. } => bail!("UNION / INTERSECT / EXCEPT are not supported"),
@@ -83,11 +90,41 @@ fn select_of(q: &Query) -> Result<&Select> {
 
 /// Collections a query reads from (used to pre-load their field lists).
 pub fn referenced_collections(q: &Query, cur_db: &str) -> Result<Vec<String>> {
-    let items = collect_from(select_of(q)?, cur_db)?;
-    let mut out: Vec<String> = vec![];
-    for i in items {
-        if !out.contains(&i.coll) {
-            out.push(i.coll);
+    referenced_collections_inner(q, cur_db, &CteMap::new())
+}
+
+fn cte_scope(q: &Query, inherited: &CteMap) -> Result<CteMap> {
+    let mut scope = inherited.clone();
+    if let Some(with) = &q.with {
+        if with.recursive {
+            bail!("Recursive CTEs are not supported");
+        }
+        let mut declared = HashSet::new();
+        for cte in &with.cte_tables {
+            let name = cte.alias.name.value.to_lowercase();
+            if !declared.insert(name.clone()) {
+                bail!("CTE '{}' is declared more than once", cte.alias.name.value);
+            }
+            let columns = cte.alias.columns.iter().map(|c| c.name.value.clone()).collect();
+            scope.insert(name, (cte.query.clone(), columns));
+        }
+    }
+    Ok(scope)
+}
+
+fn referenced_collections_inner(q: &Query, cur_db: &str, inherited: &CteMap) -> Result<Vec<String>> {
+    let ctes = cte_scope(q, inherited)?;
+    let items = collect_from(select_of(q)?, cur_db, &ctes)?;
+    let mut out = Vec::new();
+    for item in items {
+        if let Some(query) = item.derived_query {
+            for coll in referenced_collections_inner(&query, cur_db, &ctes)? {
+                if !out.contains(&coll) {
+                    out.push(coll);
+                }
+            }
+        } else if !item.coll.is_empty() && !out.contains(&item.coll) {
+            out.push(item.coll);
         }
     }
     Ok(out)
@@ -100,7 +137,72 @@ fn last_ident(n: &ObjectName) -> Result<String> {
     }
 }
 
-fn table_of(f: &TableFactor, cur_db: &str) -> Result<(String, String)> {
+fn rewrite_unnest(sql: &str) -> String {
+    let bytes = sql.as_bytes();
+    let mut out = String::with_capacity(sql.len());
+    let mut i = 0usize;
+    let mut quote: Option<u8> = None;
+    while i < bytes.len() {
+        if let Some(q) = quote {
+            out.push(bytes[i] as char);
+            if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                i += 1;
+                out.push(bytes[i] as char);
+            } else if bytes[i] == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if matches!(bytes[i], b'\'' | b'"' | b'`') {
+            quote = Some(bytes[i]);
+            out.push(bytes[i] as char);
+            i += 1;
+            continue;
+        }
+        if i + 6 <= bytes.len() && sql[i..i + 6].eq_ignore_ascii_case("UNNEST") {
+            let before_ok = i == 0 || !bytes[i - 1].is_ascii_alphanumeric() && bytes[i - 1] != b'_';
+            let after = i + 6;
+            let after_ok = after >= bytes.len() || !bytes[after].is_ascii_alphanumeric() && bytes[after] != b'_';
+            if before_ok && after_ok {
+                let mut p = after;
+                while p < bytes.len() && bytes[p].is_ascii_whitespace() { p += 1; }
+                if p < bytes.len() && bytes[p] == b'(' {
+                    let mut depth = 0i32;
+                    let mut end = None;
+                    let mut inner_quote: Option<u8> = None;
+                    let mut j = p;
+                    while j < bytes.len() {
+                        let b = bytes[j];
+                        if let Some(q) = inner_quote {
+                            if b == b'\\' && j + 1 < bytes.len() { j += 2; continue; }
+                            if b == q { inner_quote = None; }
+                        } else if matches!(b, b'\'' | b'"' | b'`') {
+                            inner_quote = Some(b);
+                        } else if b == b'(' {
+                            depth += 1;
+                        } else if b == b')' {
+                            depth -= 1;
+                            if depth == 0 { end = Some(j); break; }
+                        }
+                        j += 1;
+                    }
+                    if let Some(e) = end {
+                        out.push_str("__sqlmongo_unnest__");
+                        out.push_str(&sql[p..=e]);
+                        i = e + 1;
+                        continue;
+                    }
+                }
+            }
+        }
+        out.push(bytes[i] as char);
+        i += 1;
+    }
+    out
+}
+
+fn table_of(f: &TableFactor, cur_db: &str, ctes: &CteMap) -> Result<(String, String, Option<Expr>, Option<Box<Query>>, Vec<String>)> {
     match f {
         TableFactor::Table { name, alias, args: None, .. } => {
             if name.0.len() > 2 {
@@ -116,10 +218,47 @@ fn table_of(f: &TableFactor, cur_db: &str) -> Result<(String, String)> {
                 }
             }
             let coll = last_ident(name)?;
-            let alias = alias.as_ref().map(|a| a.name.value.clone()).unwrap_or_else(|| coll.clone());
-            Ok((alias, coll))
+            let table_alias = alias.as_ref().map(|a| a.name.value.clone()).unwrap_or_else(|| coll.clone());
+            if let Some((query, columns)) = ctes.get(&coll.to_lowercase()) {
+                let columns = alias.as_ref().filter(|a| !a.columns.is_empty())
+                    .map(|a| a.columns.iter().map(|c| c.name.value.clone()).collect())
+                    .unwrap_or_else(|| columns.clone());
+                return Ok((table_alias, String::new(), None, Some(query.clone()), columns));
+            }
+            Ok((table_alias, coll, None, None, vec![]))
         }
-        TableFactor::Derived { .. } => bail!("Subqueries in FROM are not supported"),
+        TableFactor::Table { name, alias, args: Some(args), .. } => {
+            if last_ident(name)? != "__sqlmongo_unnest__" {
+                bail!("Table-valued functions are not supported: {name}");
+            }
+            let alias = alias.as_ref().ok_or_else(|| anyhow!("UNNEST requires a table alias (e.g. AS c)"))?
+                .name.value.clone();
+            let arg = args.args.first().ok_or_else(|| anyhow!("UNNEST requires exactly one array expression"))?;
+            let expr = match arg {
+                FunctionArg::Unnamed(FunctionArgExpr::Expr(e)) => e.clone(),
+                _ => bail!("UNNEST requires a column or expression as its array"),
+            };
+            if args.args.len() != 1 {
+                bail!("UNNEST requires exactly one array expression");
+            }
+            Ok((alias, String::new(), Some(expr), None, vec![]))
+        }
+        TableFactor::UNNEST { alias, array_exprs, .. } => {
+            let alias = alias.as_ref().ok_or_else(|| anyhow!("UNNEST requires a table alias (e.g. AS c)"))?
+                .name.value.clone();
+            if array_exprs.len() != 1 {
+                bail!("UNNEST requires exactly one array expression");
+            }
+            Ok((alias, String::new(), Some(array_exprs[0].clone()), None, vec![]))
+        }
+        TableFactor::Derived { lateral, subquery, alias, .. } => {
+            if *lateral {
+                bail!("LATERAL derived tables are not supported");
+            }
+            let alias = alias.as_ref().ok_or_else(|| anyhow!("A subquery in FROM requires an alias"))?;
+            let columns = alias.columns.iter().map(|c| c.name.value.clone()).collect();
+            Ok((alias.name.value.clone(), String::new(), None, Some(subquery.clone()), columns))
+        }
         TableFactor::NestedJoin { .. } => {
             bail!("Parenthesized joins are not supported; write joins left to right")
         }
@@ -139,14 +278,14 @@ fn constraint(c: &JoinConstraint) -> Result<(Option<Expr>, Vec<String>)> {
     }
 }
 
-fn collect_from(sel: &Select, cur_db: &str) -> Result<Vec<FromItem>> {
+fn collect_from(sel: &Select, cur_db: &str, ctes: &CteMap) -> Result<Vec<FromItem>> {
     let mut items: Vec<FromItem> = vec![];
     for twj in &sel.from {
-        let (alias, coll) = table_of(&twj.relation, cur_db)?;
+        let (alias, coll, unnest, derived_query, columns) = table_of(&twj.relation, cur_db, ctes)?;
         let kind = if items.is_empty() { JoinKind::Base } else { JoinKind::Cross };
-        items.push(FromItem { alias, coll, kind, on: None, using: vec![] });
+        items.push(FromItem { alias, coll, kind, on: None, using: vec![], unnest, derived_query, derived_pipeline: vec![], schema: HashSet::new(), column_aliases: columns });
         for j in &twj.joins {
-            let (alias, coll) = table_of(&j.relation, cur_db)?;
+            let (alias, coll, unnest, derived_query, columns) = table_of(&j.relation, cur_db, ctes)?;
             let (mut kind, c) = match &j.join_operator {
                 JoinOperator::Join(c) | JoinOperator::Inner(c) | JoinOperator::StraightJoin(c) => {
                     (JoinKind::Inner, c)
@@ -164,7 +303,7 @@ fn collect_from(sel: &Select, cur_db: &str) -> Result<Vec<FromItem>> {
             if kind == JoinKind::Cross && (on.is_some() || !using.is_empty()) {
                 kind = JoinKind::Inner;
             }
-            items.push(FromItem { alias, coll, kind, on, using });
+            items.push(FromItem { alias, coll, kind, on, using, unnest, derived_query, derived_pipeline: vec![], schema: HashSet::new(), column_aliases: columns });
         }
     }
     Ok(items)
@@ -282,6 +421,83 @@ fn select_index_for(e: &Expr, sel: &[Sel]) -> Result<usize> {
 // ---------------------------------------------------------------------------
 
 pub fn plan(q: &Query, fields: &HashMap<String, HashSet<String>>, cur_db: &str) -> Result<Plan> {
+    plan_inner(q, fields, cur_db, &CteMap::new())
+}
+
+fn expose_derived(plan: Plan, aliases: &[String], fields: &HashMap<String, HashSet<String>>) -> Result<(Vec<Document>, HashSet<String>)> {
+    if plan.empty_row_pipeline.is_some() {
+        bail!("Aggregate-only subqueries in FROM are not supported when the source may be empty");
+    }
+    let mut names = Vec::new();
+    let mut star_inputs = Vec::new();
+    let mut expr_fields = Document::new();
+    for column in &plan.columns {
+        match column {
+            OutCol::Expr { name, key } => {
+                names.push(name.clone());
+                expr_fields.insert(name.clone(), format!("${key}"));
+            }
+            OutCol::Star { key, collection, .. } => {
+                let schema = fields.get(collection).unwrap_or(&plan.schema);
+                if schema.is_empty() {
+                    bail!("Cannot determine columns for * in a derived table; list the columns explicitly");
+                }
+                for name in schema {
+                    if name.contains('.') {
+                        continue;
+                    }
+                    names.push(name.clone());
+                    star_inputs.push(Bson::Document({
+                        let mut d = Document::new();
+                        d.insert(name.clone(), format!("${key}.{name}"));
+                        d
+                    }));
+                }
+            }
+        }
+    }
+    if !aliases.is_empty() {
+        if aliases.len() != names.len() {
+            bail!("Derived-table column alias count ({}) does not match the selected column count ({})", aliases.len(), names.len());
+        }
+        let mut renamed = Document::new();
+        for (old, new) in names.iter().zip(aliases) {
+            if new.contains('.') {
+                bail!("Column aliases in derived tables cannot contain dots: '{new}'");
+            }
+            let source = if let Some(value) = expr_fields.get(old) {
+                value.clone()
+            } else {
+                star_inputs.iter().find_map(|b| b.as_document().and_then(|d| d.get(old)).cloned())
+                    .ok_or_else(|| anyhow!("Cannot resolve derived-table column '{old}'"))?
+            };
+            renamed.insert(new, source);
+        }
+        names = aliases.to_vec();
+        expr_fields = renamed;
+        star_inputs.clear();
+    }
+    if names.iter().any(|n| n.contains('.')) {
+        bail!("Columns with dotted output names in a derived table need an explicit simple alias");
+    }
+    let mut exposed = Vec::new();
+    if !star_inputs.is_empty() {
+        exposed.push(dn("$mergeObjects", star_inputs));
+    }
+    if !expr_fields.is_empty() {
+        exposed.push(Bson::Document(expr_fields));
+    }
+    if exposed.is_empty() {
+        bail!("Derived query must select at least one named column");
+    }
+    let new_root = if exposed.len() == 1 { exposed.pop().unwrap() } else { dn("$mergeObjects", exposed) };
+    let mut pipeline = plan.pipeline;
+    pipeline.push(stage("$replaceRoot", d1("newRoot", new_root)));
+    Ok((pipeline, names.into_iter().collect()))
+}
+
+fn plan_inner(q: &Query, fields: &HashMap<String, HashSet<String>>, cur_db: &str, inherited_ctes: &CteMap) -> Result<Plan> {
+    let ctes = cte_scope(q, inherited_ctes)?;
     let select = select_of(q)?;
     if q.fetch.is_some() {
         bail!("FETCH is not supported; use LIMIT");
@@ -296,9 +512,21 @@ pub fn plan(q: &Query, fields: &HashMap<String, HashSet<String>>, cur_db: &str) 
     };
 
     // ---- FROM / JOIN -------------------------------------------------------
-    let mut items = collect_from(select, cur_db)?;
+    let mut items = collect_from(select, cur_db, &ctes)?;
     if items.is_empty() {
         bail!("SELECT needs a FROM clause (a collection name)");
+    }
+    let mut local_fields = fields.clone();
+    for item in &mut items {
+        if let Some(query) = item.derived_query.take() {
+            let nested = plan_inner(&query, fields, cur_db, &ctes)?;
+            item.coll = nested.collection.clone();
+            let (pipeline, schema) = expose_derived(nested, &item.column_aliases, fields)?;
+            item.derived_pipeline = pipeline;
+            item.schema = schema;
+            let schema_key = format!("__derived_{}", item.alias);
+            local_fields.insert(schema_key, item.schema.clone());
+        }
     }
     if let Some(pos) = items.iter().position(|i| i.kind == JoinKind::Right) {
         if pos != 1 {
@@ -323,8 +551,15 @@ pub fn plan(q: &Query, fields: &HashMap<String, HashSet<String>>, cur_db: &str) 
         }
     }
 
-    let aliases: Vec<(String, String)> = items.iter().map(|i| (i.alias.clone(), i.coll.clone())).collect();
-    let mut tr = Tr::new(aliases, fields);
+    let aliases: Vec<(String, String)> = items.iter().map(|i| {
+        let collection = if i.schema.is_empty() {
+            i.coll.clone()
+        } else {
+            format!("__derived_{}", i.alias)
+        };
+        (i.alias.clone(), collection)
+    }).collect();
+    let mut tr = Tr::new(aliases, &local_fields);
     let multi = tr.multi;
     let base_alias = items[0].alias.clone();
 
@@ -378,7 +613,7 @@ pub fn plan(q: &Query, fields: &HashMap<String, HashSet<String>>, cur_db: &str) 
         }
     }
 
-    let mut stages: Vec<Document> = vec![];
+    let mut stages: Vec<Document> = items[0].derived_pipeline.clone();
     if !pre.is_empty() {
         tr.mode = Mode::Bare;
         let mut docs = vec![];
@@ -406,6 +641,27 @@ pub fn plan(q: &Query, fields: &HashMap<String, HashSet<String>>, cur_db: &str) 
     for i in 1..items.len() {
         let new = items[i].alias.clone();
         tr.lets.clear();
+        if let Some(array_expr) = &items[i].unnest {
+            tr.mode = Mode::Plain;
+            let arr = tr.expr(array_expr)?;
+            tr.mode = Mode::Plain;
+            let path = is_field_ref(&arr)
+                .ok_or_else(|| anyhow!("UNNEST array expression must resolve to a field path"))?;
+            let mut normalize = Document::new();
+            normalize.insert(
+                path.to_string(),
+                dn("$cond", vec![d1("$isArray", arr.clone()), arr.clone(), Bson::Array(vec![])]),
+            );
+            stages.push(stage("$addFields", Bson::Document(normalize)));
+            let mut uw = Document::new();
+            uw.insert("path", format!("${path}"));
+            uw.insert("preserveNullAndEmptyArrays", items[i].kind == JoinKind::Left);
+            stages.push(stage("$unwind", Bson::Document(uw)));
+            let mut af = Document::new();
+            af.insert(new.clone(), arr);
+            stages.push(stage("$addFields", Bson::Document(af)));
+            continue;
+        }
         let mut local: Vec<Document> = vec![];
         let mut cross: Vec<Bson> = vec![];
         for c in &join_conds[i] {
@@ -425,7 +681,7 @@ pub fn plan(q: &Query, fields: &HashMap<String, HashSet<String>>, cur_db: &str) 
                 cross.push(b?);
             }
         }
-        let mut pipeline: Vec<Bson> = vec![];
+        let mut pipeline: Vec<Bson> = items[i].derived_pipeline.iter().cloned().map(Bson::Document).collect();
         let mut conds: Vec<Document> = local;
         if !cross.is_empty() {
             let e = if cross.len() == 1 { cross.pop().unwrap() } else { dn("$and", cross) };
@@ -763,13 +1019,120 @@ pub fn plan(q: &Query, fields: &HashMap<String, HashSet<String>>, cur_db: &str) 
         stages.push(stage("$project", Bson::Document(project)));
     }
 
-    Ok(Plan { collection: items[0].coll.clone(), pipeline: stages, columns, empty_row_pipeline })
+    let mut schema = HashSet::new();
+    for column in &columns {
+        match column {
+            OutCol::Expr { name, .. } => {
+                schema.insert(name.clone());
+            }
+            OutCol::Star { collection, .. } => {
+                if let Some(names) = local_fields.get(collection) {
+                    schema.extend(names.iter().filter(|name| !name.contains('.')).cloned());
+                }
+            }
+        }
+    }
+    Ok(Plan { collection: items[0].coll.clone(), pipeline: stages, columns, schema, empty_row_pipeline })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::convert::to_json;
+
+    fn array_fields() -> HashMap<String, HashSet<String>> {
+        let mut f = HashMap::new();
+        f.insert("users".into(), ["_id","name","companies","tags","projects"].iter().map(|x| x.to_string()).collect());
+        f.insert("orders".into(), ["_id","user_id","status"].iter().map(|x| x.to_string()).collect());
+        f.insert("campaigns".into(), ["_id","name","companyId"].iter().map(|x| x.to_string()).collect());
+        f.insert("comapnies".into(), ["_id","name"].iter().map(|x| x.to_string()).collect());
+        f.insert("v2messages".into(), ["_id","createdAt","meta"].iter().map(|x| x.to_string()).collect());
+        f
+    }
+
+    #[test]
+    fn array_feature_pipelines_are_generated() {
+        let f = array_fields();
+        let queries = [
+            "SELECT name, ARRAY_FIND(companies,'name','Facebook','id') AS fb_id FROM users",
+            "SELECT * FROM users WHERE ARRAY_ANY(companies, name = 'Facebook' AND id > 10)",
+            "SELECT u.name, c.name AS company, c.id FROM users u CROSS JOIN UNNEST(u.companies) AS c WHERE c.name='Facebook'",
+            "SELECT u.name, t FROM users u CROSS JOIN UNNEST(u.tags) AS t",
+            "SELECT u.name, c.name, p.id FROM users u CROSS JOIN UNNEST(u.companies) AS c CROSS JOIN UNNEST(c.projects) AS p",
+            "SELECT u.name, c.name AS company FROM users u LEFT JOIN UNNEST(u.companies) AS c",
+        ];
+        for sql in queries {
+            let q = parse_select(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+            let p = plan(&q, &f, "t").unwrap_or_else(|e| panic!("{sql}: {e}"));
+            println!("{sql}\n{}", serde_json::to_string_pretty(&p.pipeline.iter().map(|d| Bson::Document(d.clone()).into_relaxed_extjson()).collect::<Vec<_>>()).unwrap());
+        }
+
+        let find_sql = "SELECT name, ARRAY_FIND(companies,'name','Facebook','id') AS fb_id FROM users";
+        let find = plan(&parse_select(find_sql).unwrap(), &f, "t").unwrap();
+        assert_eq!(find.pipeline.len(), 1);
+        assert!(find.pipeline[0].contains_key("$project"));
+        let find_project = find.pipeline[0].get_document("$project").unwrap();
+        assert_eq!(find_project.get_str("c0").unwrap(), "$name");
+        assert!(find_project.get_document("c1").unwrap().contains_key("$let"));
+
+        let any_sql = "SELECT u.name FROM users u WHERE ARRAY_ANY(companies, name = 'Facebook' AND id > 10)";
+        let any = plan(&parse_select(any_sql).unwrap(), &f, "t").unwrap();
+        assert_eq!(any.pipeline.len(), 2);
+        assert_eq!(
+            any.pipeline[0].get_document("$match").unwrap().get_document("companies").unwrap().get_document("$elemMatch").unwrap().contains_key("$and"),
+            true
+        );
+
+        let left_sql = "SELECT u.name, c.name AS company FROM users u LEFT JOIN UNNEST(u.companies) AS c";
+        let left = plan(&parse_select(left_sql).unwrap(), &f, "t").unwrap();
+        assert_eq!(left.pipeline.len(), 5);
+        assert_eq!(left.pipeline[2].get_document("$unwind").unwrap().get_bool("preserveNullAndEmptyArrays").unwrap(), true);
+        assert_eq!(left.pipeline[3].get_document("$addFields").unwrap().get_str("c").unwrap(), "$u.companies");
+
+        let scalar_sql = "SELECT u.name, t FROM users u CROSS JOIN UNNEST(u.tags) AS t";
+        let scalar = plan(&parse_select(scalar_sql).unwrap(), &f, "t").unwrap();
+        assert_eq!(scalar.pipeline[3].get_document("$addFields").unwrap().get_str("t").unwrap(), "$u.tags");
+        assert_eq!(scalar.pipeline[4].get_document("$project").unwrap().get_str("c1").unwrap(), "$t");
+    }
+
+    #[test]
+    fn derived_tables_and_ctes_run_as_nested_pipelines() {
+        let f = array_fields();
+        let derived_sql = "SELECT ck.name, c.name, c._id FROM campaigns c LEFT JOIN comapnies ck ON ck._id = c.companyId LEFT JOIN (SELECT meta.campaignLaunchData.campaignId AS campaignid FROM v2messages WHERE createdAt > '2026-12-23T00:00:00.141Z') sq ON sq.campaignid = c._id";
+        let derived_query = parse_select(derived_sql).unwrap();
+        assert_eq!(referenced_collections(&derived_query, "t").unwrap(), vec!["campaigns", "comapnies", "v2messages"]);
+        let derived = plan(&derived_query, &f, "t").unwrap();
+        assert_eq!(derived.collection, "campaigns");
+        let lookup = derived.pipeline.iter()
+            .filter_map(|stage| stage.get_document("$lookup").ok())
+            .find(|lookup| lookup.get_str("from").ok() == Some("v2messages"))
+            .unwrap();
+        let lookup_pipeline = lookup.get_array("pipeline").unwrap();
+        assert!(lookup_pipeline.iter().any(|stage| stage.as_document().unwrap().contains_key("$match")));
+        assert!(lookup_pipeline.iter().any(|stage| stage.as_document().unwrap().contains_key("$replaceRoot")));
+
+        let cte_sql = "WITH sq AS (SELECT meta.campaignLaunchData.campaignId AS campaignid FROM v2messages WHERE createdAt > '2026-12-23T00:00:00.141Z') SELECT c.name, sq.campaignid FROM campaigns c LEFT JOIN sq ON sq.campaignid = c._id";
+        let cte_query = parse_select(cte_sql).unwrap();
+        assert_eq!(referenced_collections(&cte_query, "t").unwrap(), vec!["campaigns", "v2messages"]);
+        let cte = plan(&cte_query, &f, "t").unwrap();
+        assert!(cte.pipeline.iter().any(|stage| {
+            stage.get_document("$lookup").ok().is_some_and(|lookup| lookup.get_str("from").ok() == Some("v2messages"))
+        }));
+
+        let base_sql = "SELECT sq.campaignid FROM (SELECT meta.campaignLaunchData.campaignId AS id FROM v2messages) AS sq(campaignid)";
+        let base = plan(&parse_select(base_sql).unwrap(), &f, "t").unwrap();
+        assert_eq!(base.collection, "v2messages");
+        assert!(base.pipeline.iter().any(|stage| stage.get_document("$replaceRoot").is_ok()));
+
+        let star_sql = "SELECT sq.name FROM (SELECT * FROM campaigns) AS sq";
+        let star = plan(&parse_select(star_sql).unwrap(), &f, "t").unwrap();
+        assert_eq!(star.pipeline.last().unwrap().get_document("$project").unwrap().get_str("c0").unwrap(), "$name");
+
+        let chained_cte = "WITH first_cte AS (SELECT _id FROM campaigns), second_cte AS (SELECT _id FROM first_cte) SELECT second_cte._id FROM second_cte";
+        let chained_query = parse_select(chained_cte).unwrap();
+        assert_eq!(referenced_collections(&chained_query, "t").unwrap(), vec!["campaigns"]);
+        plan(&chained_query, &f, "t").unwrap();
+    }
 
     /// Dev harness: reads /tmp/queries.json, writes /tmp/pipelines.json (used with mingo for semantic checks).
     #[test]

@@ -8,6 +8,7 @@
     "dev:desktop": "vite --mode desktop --host 127.0.0.1 --port 1420 --strictPort",
     "build": "tsc --noEmit && vite build",
     "build:desktop": "tsc --noEmit && vite build --mode desktop",
+    "test:arrays": "node test/array-pipelines.mjs",
     "tauri": "tauri",
     "typecheck": "tsc --noEmit"
   },
@@ -20,11 +21,12 @@
     "react-dom": "^19.3.1"
   },
   "devDependencies": {
+    "@tauri-apps/cli": "^2",
     "@types/react": "^19.3.4",
     "@types/react-dom": "^19.3.0",
     "@vitejs/plugin-react": "^6.3.1",
+    "mingo": "^7.2.8",
     "typescript": "^7.1.2",
-    "vite": "^8.4.4",
-    "@tauri-apps/cli": "^2"
+    "vite": "^8.4.4"
   }
 }

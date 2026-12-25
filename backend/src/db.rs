@@ -114,8 +114,12 @@ fn record(
             match v {
                 Bson::Document(sub) => record(&path, sub, depth + 1, order, types),
                 Bson::Array(a) => {
-                    if let Some(Bson::Document(sub)) = a.first() {
-                        record(&path, sub, depth + 1, order, types);
+                    for element in a.iter().take(20) {
+                        match element {
+                            Bson::Document(sub) => record(&format!("{path}[]"), sub, depth + 1, order, types),
+                            Bson::Array(_) => {}
+                            _ => {}
+                        }
                     }
                 }
                 _ => {}

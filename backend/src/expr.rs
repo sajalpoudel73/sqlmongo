@@ -15,7 +15,7 @@ use regex::Regex;
 use sqlparser::ast::{
     BinaryOperator as BinOp, CeilFloorKind, DateTimeField, DuplicateTreatment, Expr, Function,
     FunctionArg, FunctionArgExpr, FunctionArgumentClause, FunctionArguments, InTarget, Interval,
-    ObjectNamePart, TrimWhereField, UnaryOperator as UnOp, Value as SqlValue,
+    ObjectNamePart, TrimWhereField, UnaryOperator as UnOp, Value as SqlValue, AccessExpr,
 };
 
 // ---------------------------------------------------------------------------
@@ -37,6 +37,26 @@ fn s(v: &str) -> Bson {
     Bson::String(v.to_string())
 }
 
+fn is_null_expr(value: Bson) -> Bson {
+    dn(
+        "$or",
+        vec![
+            dn("$lte", vec![value.clone(), Bson::Null]),
+            dn("$eq", vec![value, lit(Bson::Array(vec![]))]),
+        ],
+    )
+}
+
+fn is_not_null_expr(value: Bson) -> Bson {
+    dn(
+        "$and",
+        vec![
+            dn("$gt", vec![value.clone(), Bson::Null]),
+            dn("$ne", vec![value, lit(Bson::Array(vec![]))]),
+        ],
+    )
+}
+
 /// Make a value safe to use as the value of a `$project` field (a bare number or
 /// boolean would be read as an include/exclude flag).
 pub fn proj_safe(v: Bson) -> Bson {
@@ -51,6 +71,18 @@ pub fn proj_safe(v: Bson) -> Bson {
 // ---------------------------------------------------------------------------
 
 pub fn ident_parts(e: &Expr) -> Option<Vec<String>> {
+    if let Expr::CompoundFieldAccess { root, access_chain } = e {
+        if let Some(mut parts) = ident_parts(root) {
+            for access in access_chain {
+                if let AccessExpr::Dot(Expr::Identifier(id)) = access {
+                    parts.push(id.value.clone());
+                } else {
+                    return None;
+                }
+            }
+            return Some(parts);
+        }
+    }
     let idents: Vec<&sqlparser::ast::Ident> = match e {
         Expr::Identifier(i) => vec![i],
         Expr::CompoundIdentifier(v) => v.iter().collect(),
@@ -426,6 +458,8 @@ pub enum Mode {
     Bare,
     /// Inside a `$lookup` sub-pipeline for the given (new) alias; other aliases become `let` vars.
     Lookup(String),
+    /// Inside ARRAY_ANY/ARRAY_ALL predicates: bare identifiers refer to $$this element fields.
+    Element,
     /// After `$group`: group keys live in `_id.gN`, aggregates in `aN`.
     Post,
 }
@@ -459,6 +493,7 @@ pub struct Tr<'a> {
     pub agg: Option<AggState>,
     pub select_aliases: HashMap<String, Expr>,
     pub alias_ok: bool,
+    pub element_scope: bool,
 }
 
 impl<'a> Tr<'a> {
@@ -476,6 +511,7 @@ impl<'a> Tr<'a> {
             agg: None,
             select_aliases: HashMap::new(),
             alias_ok: false,
+            element_scope: false,
         }
     }
 
@@ -489,6 +525,17 @@ impl<'a> Tr<'a> {
 
     /// Resolve identifier parts to (table alias, field path).
     pub fn resolve(&self, parts: &[String]) -> Result<(String, String)> {
+        if parts.len() == 1 && self.element_scope {
+            return Ok(("".to_string(), parts[0].clone()));
+        }
+        if parts.len() == 1 {
+            if let Some(a) = self.find_alias(&parts[0]) {
+                let coll = self.aliases.iter().find(|(x, _)| x == &a).map(|(_, c)| c.as_str()).unwrap_or("");
+                if coll.is_empty() {
+                    return Ok((a, String::new()));
+                }
+            }
+        }
         if parts.len() >= 2 {
             if let Some(a) = self.find_alias(&parts[0]) {
                 return Ok((a, parts[1..].join(".")));
@@ -541,9 +588,20 @@ impl<'a> Tr<'a> {
     fn col_expr(&mut self, parts: &[String]) -> Result<Bson> {
         let (alias, path) = self.resolve(parts)?;
         Ok(match self.mode.clone() {
+            Mode::Element => {
+                if path.is_empty() {
+                    Bson::String("$$this".to_string())
+                } else {
+                    Bson::String(format!("$$this.{path}"))
+                }
+            }
             Mode::Plain | Mode::Post => {
                 if self.multi {
-                    Bson::String(format!("${alias}.{path}"))
+                    if path.is_empty() {
+                        Bson::String(format!("${alias}"))
+                    } else {
+                        Bson::String(format!("${alias}.{path}"))
+                    }
                 } else {
                     Bson::String(format!("${path}"))
                 }
@@ -602,6 +660,21 @@ impl<'a> Tr<'a> {
             }
         }
         match e {
+            Expr::CompoundFieldAccess { root, access_chain } => {
+                let mut result = self.expr(root)?;
+                for access in access_chain {
+                    match access {
+                        AccessExpr::Dot(Expr::Identifier(id)) => {
+                            let mut get = Document::new();
+                            get.insert("field", Bson::String(id.value.clone()));
+                            get.insert("input", result);
+                            result = d1("$getField", Bson::Document(get));
+                        }
+                        _ => bail!("Unsupported field access: {e}"),
+                    }
+                }
+                Ok(result)
+            }
             Expr::Identifier(_) | Expr::CompoundIdentifier(_) => {
                 let parts = ident_parts(e).unwrap();
                 self.col_expr(&parts)
@@ -639,8 +712,8 @@ impl<'a> Tr<'a> {
                 other => bail!("Unsupported operator: {other}"),
             },
             Expr::BinaryOp { left, op, right } => self.binary(e, left, op, right),
-            Expr::IsNull(x) => Ok(dn("$lte", vec![self.expr(x)?, Bson::Null])),
-            Expr::IsNotNull(x) => Ok(dn("$gt", vec![self.expr(x)?, Bson::Null])),
+            Expr::IsNull(x) => Ok(is_null_expr(self.expr(x)?)),
+            Expr::IsNotNull(x) => Ok(is_not_null_expr(self.expr(x)?)),
             Expr::IsTrue(x) => Ok(dn("$eq", vec![self.expr(x)?, Bson::Boolean(true)])),
             Expr::IsNotTrue(x) => Ok(dn("$ne", vec![self.expr(x)?, Bson::Boolean(true)])),
             Expr::IsFalse(x) => Ok(dn("$eq", vec![self.expr(x)?, Bson::Boolean(false)])),
@@ -1057,6 +1130,79 @@ impl<'a> Tr<'a> {
             if let Expr::Interval(iv) = unnest(exprs[1]) {
                 let start = self.expr(exprs[0])?;
                 return self.date_shift(start, iv, matches!(name.as_str(), "date_sub" | "subdate"));
+            }
+        }
+        if matches!(name.as_str(), "array_find" | "array_filter" | "array_any" | "array_all") {
+            if n < 2 {
+                bail!("{}() takes at least 2 arguments", name.to_uppercase());
+            }
+            match name.as_str() {
+                "array_find" | "array_filter" => {
+                    if name == "array_find" && n != 3 && n != 4 {
+                        bail!("ARRAY_FIND() takes 3 arguments, or 4 with a member name");
+                    }
+                    if name == "array_filter" && n != 3 {
+                        bail!("ARRAY_FILTER() takes exactly 3 arguments");
+                    }
+                    let _parts = ident_parts(unnest(exprs[0]))
+                        .ok_or_else(|| anyhow!("ARRAY function first argument must be a column (array field)"))?;
+                    let key = str_literal(exprs[1])
+                        .ok_or_else(|| anyhow!("ARRAY_FIND/ARRAY_FILTER key must be a string literal"))?;
+                    let arr = self.expr(exprs[0])?;
+                    let value = self.expr(exprs[2])?;
+                    let cond_doc = d1("$eq", Bson::Array(vec![Bson::String(format!("$$this.{key}")), value]));
+                    let safe_arr = dn("$cond", vec![d1("$isArray", arr.clone()), arr, Bson::Array(vec![])]);
+                    let mut filter_doc = Document::new();
+                    filter_doc.insert("input", safe_arr);
+                    filter_doc.insert("cond", cond_doc);
+                    if name == "array_filter" {
+                        return Ok(d1("$filter", Bson::Document(filter_doc)));
+                    }
+                    let elem = dn("$arrayElemAt", vec![d1("$filter", Bson::Document(filter_doc)), Bson::Int32(0)]);
+                    let member = if n == 4 {
+                        Some(str_literal(exprs[3]).ok_or_else(|| anyhow!("ARRAY_FIND fourth argument must be a string literal member name"))?)
+                    } else { None };
+                    let out = match member {
+                        Some(m) => dn("$ifNull", vec![Bson::String(format!("$$m.{m}")), Bson::Null]),
+                        None => dn("$ifNull", vec![Bson::String("$$m".to_string()), Bson::Null]),
+                    };
+                    let mut let_doc = Document::new();
+                    let mut vars = Document::new();
+                    vars.insert("m", elem);
+                    let_doc.insert("vars", Bson::Document(vars));
+                    let_doc.insert("in", out);
+                    return Ok(d1("$let", Bson::Document(let_doc)));
+                }
+                "array_any" | "array_all" => {
+                    if n != 2 {
+                        bail!("{}() takes exactly 2 arguments", name.to_uppercase());
+                    }
+                    let _parts = ident_parts(unnest(exprs[0]))
+                        .ok_or_else(|| anyhow!("ARRAY_ANY/ARRAY_ALL first argument must be a column (array field)"))?;
+                    let arr = self.expr(exprs[0])?;
+                    let old_mode = std::mem::replace(&mut self.mode, Mode::Element);
+                    let old_scope = self.element_scope;
+                    self.element_scope = true;
+                    let pred = self.expr(exprs[1]);
+                    self.element_scope = old_scope;
+                    self.mode = old_mode;
+                    let pred = pred?;
+                    let safe_arr = dn("$cond", vec![d1("$isArray", arr.clone()), arr.clone(), Bson::Array(vec![])]);
+                    let mut filter_doc = Document::new();
+                    filter_doc.insert("input", safe_arr.clone());
+                    filter_doc.insert("cond", pred.clone());
+                    let size = d1("$size", d1("$filter", Bson::Document(filter_doc)));
+                    let r = dn("$gt", vec![size, Bson::Int32(0)]);
+                    if name == "array_all" {
+                        let mut fail_filter = Document::new();
+                        fail_filter.insert("input", safe_arr.clone());
+                        fail_filter.insert("cond", dn("$not", vec![pred.clone()]));
+                        let no_failures = dn("$eq", vec![d1("$size", d1("$filter", Bson::Document(fail_filter))), Bson::Int32(0)]);
+                        return Ok(dn("$and", vec![d1("$isArray", arr.clone()), no_failures]));
+                    }
+                    return Ok(r);
+                }
+                _ => unreachable!(),
             }
         }
         let mut a: Vec<Bson> = vec![];
@@ -1507,6 +1653,46 @@ impl<'a> Tr<'a> {
                 d.insert("$nor", Bson::Array(vec![Bson::Document(inner)]));
                 Ok(d)
             }
+            Expr::Function(f) if fn_name(f) == "array_any" => {
+                let name = fn_name(f);
+                let (args, _, _) = fn_arg_list(f)?;
+                let raw = arg_exprs(args)?;
+                if raw.len() != 2 {
+                    bail!("{}() takes exactly 2 arguments", name.to_uppercase());
+                }
+                let exprs: Vec<&Expr> = raw.iter().map(|a| match a {
+                    FunctionArgExpr::Expr(x) => Ok(x),
+                    _ => bail!("{}(*) is not valid", name.to_uppercase()),
+                }).collect::<Result<Vec<_>>>()?;
+                let _parts = ident_parts(unnest(exprs[0]))
+                    .ok_or_else(|| anyhow!("ARRAY_ANY/ARRAY_ALL first argument must be a column (array field)"))?;
+                let array_path = self.query_path(exprs[0])?
+                    .ok_or_else(|| anyhow!("ARRAY_ANY/ARRAY_ALL array field could not be resolved"))?;
+                let old_mode = std::mem::replace(&mut self.mode, Mode::Bare);
+                let old_scope = self.element_scope;
+                self.element_scope = true;
+                let elem_doc = match self.match_doc(exprs[1]) {
+                    Ok(d) => d,
+                    Err(e) => {
+                        self.element_scope = old_scope;
+                        self.mode = old_mode;
+                        return Err(e);
+                    }
+                };
+                self.element_scope = old_scope;
+                self.mode = old_mode;
+                let mut elem_match = Document::new();
+                elem_match.insert("$elemMatch", Bson::Document(if name == "array_all" {
+                    let mut neg = Document::new();
+                    neg.insert("$nor", Bson::Array(vec![Bson::Document(elem_doc)]));
+                    neg
+                } else {
+                    elem_doc
+                }));
+                let mut d = Document::new();
+                d.insert(array_path, Bson::Document(elem_match));
+                Ok(d)
+            }
             Expr::BinaryOp { left, op, right }
                 if matches!(
                     op,
@@ -1534,11 +1720,31 @@ impl<'a> Tr<'a> {
                 self.expr_match(e)
             }
             Expr::IsNull(x) => match self.query_path(x)? {
-                Some(p) => Ok(one_field(&p, Bson::Null)),
+                Some(p) => {
+                    let mut d = Document::new();
+                    d.insert(
+                        "$or",
+                        Bson::Array(vec![
+                            Bson::Document(one_field(&p, Bson::Null)),
+                            Bson::Document(one_field(&p, Bson::Array(vec![]))),
+                        ]),
+                    );
+                    Ok(d)
+                }
                 None => self.expr_match(e),
             },
             Expr::IsNotNull(x) => match self.query_path(x)? {
-                Some(p) => Ok(one_field(&p, d1("$ne", Bson::Null))),
+                Some(p) => {
+                    let mut d = Document::new();
+                    d.insert(
+                        "$and",
+                        Bson::Array(vec![
+                            Bson::Document(one_field(&p, d1("$ne", Bson::Null))),
+                            Bson::Document(one_field(&p, d1("$ne", Bson::Array(vec![])))),
+                        ]),
+                    );
+                    Ok(d)
+                }
                 None => self.expr_match(e),
             },
             Expr::IsTrue(x) => match self.query_path(x)? {
@@ -1729,5 +1935,73 @@ fn mirror(o: &str) -> &str {
         "<" => ">",
         "<=" => ">=",
         x => x,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sqlparser::dialect::GenericDialect;
+    use sqlparser::parser::Parser;
+
+    fn parse_expr(sql: &str) -> Expr {
+        let mut parser = Parser::new(&GenericDialect {}).try_with_sql(sql).unwrap();
+        parser.parse_expr().unwrap()
+    }
+
+    fn translator(fields: &HashMap<String, HashSet<String>>) -> Tr<'_> {
+        Tr::new(vec![("t".into(), "items".into())], fields)
+    }
+
+    #[test]
+    fn null_expressions_include_empty_arrays() {
+        let fields = HashMap::new();
+        let mut tr = translator(&fields);
+        let value = Bson::String("$value".into());
+
+        assert_eq!(
+            tr.expr(&parse_expr("value IS NULL")).unwrap(),
+            is_null_expr(value.clone())
+        );
+        assert_eq!(
+            tr.expr(&parse_expr("value IS NOT NULL")).unwrap(),
+            is_not_null_expr(value)
+        );
+    }
+
+    #[test]
+    fn null_match_filters_include_and_exclude_empty_arrays() {
+        let fields = HashMap::new();
+        let mut tr = translator(&fields);
+        let mut expected_is_null = Document::new();
+        expected_is_null.insert(
+            "$or",
+            Bson::Array(vec![
+                Bson::Document(one_field("value", Bson::Null)),
+                Bson::Document(one_field("value", Bson::Array(vec![]))),
+            ]),
+        );
+
+        let mut not_null = Document::new();
+        not_null.insert("$ne", Bson::Null);
+        let mut not_empty_array = Document::new();
+        not_empty_array.insert("$ne", Bson::Array(vec![]));
+        let mut expected_is_not_null = Document::new();
+        expected_is_not_null.insert(
+            "$and",
+            Bson::Array(vec![
+                Bson::Document(one_field("value", Bson::Document(not_null))),
+                Bson::Document(one_field("value", Bson::Document(not_empty_array))),
+            ]),
+        );
+
+        assert_eq!(
+            tr.match_doc(&parse_expr("value IS NULL")).unwrap(),
+            expected_is_null
+        );
+        assert_eq!(
+            tr.match_doc(&parse_expr("value IS NOT NULL")).unwrap(),
+            expected_is_not_null
+        );
     }
 }
